@@ -31,13 +31,18 @@ a file so the launcher can reopen it using `$0`.
 
 | Option | Output | How to run | Writable storage at runtime |
 | --- | --- | --- | --- |
-| Default | One executable | `./hello` | Extraction needs a writable location that allows execution |
+| Default | One executable | `./hello` | None on Linux with in-memory execution. Only the extraction fallback needs writable storage. |
 | `--split` | Directory of ELFs and a launcher | `./hello-dir/run` | None |
 | `--iso` | One executable Rock Ridge ISO | `./hello.iso` or the mounted `run` | Same as default when run directly, none when mounted |
 
-For a **fully read-only host**, use `--split` or mount an ISO with execution
-enabled. Both run the selected ELF directly using `/bin/sh`, `uname` and
-`dirname`. The application itself may have additional storage requirements.
+**The default bundle can run on a fully read-only Linux system** when the
+kernel and an installed runtime support [in-memory execution](#runtime-behavior).
+If the launcher falls back to extraction, it needs a writable directory
+that allows execution.
+
+For read-only hosts without that support, use `--split` or mount an ISO
+with execution enabled. Both run the selected ELF directly using `/bin/sh`,
+`uname` and `dirname`. The application itself may need writable storage.
 
 ```sh
 ./superelf --split -o hello-dir Linux=hello-linux FreeBSD=hello-freebsd
