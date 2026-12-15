@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+"""Bundle ELF executables for multiple operating systems and architectures."""
+
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import tempfile
+
+
+# EI_OSABI. System V (0) is shared by several systems, including Linux.
+OS_ABI = {
+    1: "HP-UX",
+    2: "NetBSD",
+    3: "Linux",
+    6: "SunOS",
+    9: "FreeBSD",
+    12: "OpenBSD",
+}
+
+
+# e_machine, EI_CLASS, EI_DATA -> shell patterns for the host CPU name
+TARGETS = {
+    (3, 1, 1): "i386|i486|i586|i686|i86pc",
+    (62, 2, 1): "x86_64|amd64",
+    (40, 1, 1): "arm|armv[4-8]*l|armv[4-8]|earm|earmv[4-8]|earm*hf",
+    (40, 1, 2): "armeb|armv[4-8]*b|earm*eb",
+    (183, 2, 1): "aarch64|arm64",
+    (183, 2, 2): "aarch64_be",
+    (243, 1, 1): "riscv32",
+    (243, 2, 1): "riscv64",
+    (20, 1, 2): "ppc|powerpc",
+    (21, 2, 2): "ppc64|powerpc64",
+    (21, 2, 1): "ppc64le|powerpc64le",
+    (22, 2, 2): "s390x",
+    (22, 1, 2): "s390",
+    (258, 2, 1): "loongarch64",
+    (2, 1, 2): "sparc",
+    (18, 1, 2): "sparc",
+    (43, 2, 2): "sparc64|sparcv9",
+    (50, 2, 1): "ia64",
+    (50, 2, 2): "ia64",
+    (4, 1, 2): "m68k",
+}
+
+
+def identify(path):
+    with path.open("rb") as source:
+        header = source.read(64)
+    if len(header) < 52 or header[:4] != b"\x7fELF" or header[6] != 1:
+        raise ValueError(f"{path} is missing a valid ELF header")
+    width, encoding = header[4:6]
+    order = "<" if encoding == 1 else ">"
+    kind, machine = struct.unpack_from(order + "HH", header, 16)
+    target = TARGETS.get((machine, width, encoding))
+    if not target:
+        raise ValueError(f"{path} has unsupported ELF target {(machine, width, encoding)}")
+    if width == 2 and len(header) < 64:
+        raise ValueError(f"{path} has a truncated ELF header")
+    entry = struct.unpack_from(order + ("I" if width == 1 else "Q"), header, 24)[0]
+    if kind not in (2, 3) or not entry:
+        raise ValueError(f"{path} must be an executable or PIE with an entry point")
+    return OS_ABI.get(header[7]), target
+
+
+START = """#!/bin/sh
+# This generated SuperELF launcher is dedicated to the public domain under CC0 1.0.
+# https://creativecommons.org/publicdomain/zero/1.0/
+# Bundled ELF files retain their own licenses.
+#
+# Creative Commons Legal Code
+#
+# CC0 1.0 Universal
+#
+#     CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
+#     LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
+#     ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
+#     INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+#     REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
+#     PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
+#     THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
+#     HEREUNDER.
+#
+# Statement of Purpose
+#
+# The laws of most jurisdictions throughout the world automatically confer
+# exclusive Copyright and Related Rights (defined below) upon the creator
+# and subsequent owner(s) (each and all, an "owner") of an original work of
+# authorship and/or a database (each, a "Work").
+#
+# Certain owners wish to permanently relinquish those rights to a Work for
+# the purpose of contributing to a commons of creative, cultural and
+# scientific works ("Commons") that the public can reliably and without fear
+# of later claims of infringement build upon, modify, incorporate in other
+# works, reuse and redistribute as freely as possible in any form whatsoever
+# and for any purposes, including without limitation commercial purposes.
+# These owners may contribute to the Commons to promote the ideal of a free
+# culture and the further production of creative, cultural and scientific
+# works, or to gain reputation or greater distribution for their Work in
+# part through the use and efforts of others.
+#
+# For these and/or other purposes and motivations, and without any
+# expectation of additional consideration or compensation, the person
+# associating CC0 with a Work (the "Affirmer"), to the extent that he or she
+# is an owner of Copyright and Related Rights in the Work, voluntarily
+# elects to apply CC0 to the Work and publicly distribute the Work under its
+# terms, with knowledge of his or her Copyright and Related Rights in the
+# Work and the meaning and intended legal effect of CC0 on those rights.
+#
+# 1. Copyright and Related Rights. A Work made available under CC0 may be
+# protected by copyright and related or neighboring rights ("Copyright and
+# Related Rights"). Copyright and Related Rights include, but are not
+# limited to, the following:
+#
+#   i. the right to reproduce, adapt, distribute, perform, display,
+#      communicate, and translate a Work;
+#  ii. moral rights retained by the original author(s) and/or performer(s);
+# iii. publicity and privacy rights pertaining to a person's image or
+#      likeness depicted in a Work;
+#  iv. rights protecting against unfair competition in regards to a Work,
+#      subject to the limitations in paragraph 4(a), below;
+#   v. rights protecting the extraction, dissemination, use and reuse of data
+#      in a Work;
+#  vi. database rights (such as those arising under Directive 96/9/EC of the
+#      European Parliament and of the Council of 11 March 1996 on the legal
+#      protection of databases, and under any national implementation
+#      thereof, including any amended or successor version of such
+#      directive); and
+# vii. other similar, equivalent or corresponding rights throughout the
+#      world based on applicable law or treaty, and any national
+#      implementations thereof.
+#
+# 2. Waiver. To the greatest extent permitted by, but not in contravention
+# of, applicable law, Affirmer hereby overtly, fully, permanently,
+# irrevocably and unconditionally waives, abandons, and surrenders all of
+# Affirmer's Copyright and Related Rights and associated claims and causes
+# of action, whether now known or unknown (including existing as well as
+# future claims and causes of action), in the Work (i) in all territories
+# worldwide, (ii) for the maximum duration provided by applicable law or
+# treaty (including future time extensions), (iii) in any current or future
+# medium and for any number of copies, and (iv) for any purpose whatsoever,
+# including without limitation commercial, advertising or promotional
+# purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
+# member of the public at large and to the detriment of Affirmer's heirs and
+# successors, fully intending that such Waiver shall not be subject to
+# revocation, rescission, cancellation, termination, or any other legal or
+# equitable action to disrupt the quiet enjoyment of the Work by the public
+# as contemplated by Affirmer's express Statement of Purpose.
+#
+# 3. Public License Fallback. Should any part of the Waiver for any reason
+# be judged legally invalid or ineffective under applicable law, then the
+# Waiver shall be preserved to the maximum extent permitted taking into
+# account Affirmer's express Statement of Purpose. In addition, to the
+# extent the Waiver is so judged Affirmer hereby grants to each affected
+# person a royalty-free, non transferable, non sublicensable, non exclusive,
+# irrevocable and unconditional license to exercise Affirmer's Copyright and
+# Related Rights in the Work (i) in all territories worldwide, (ii) for the
+# maximum duration provided by applicable law or treaty (including future
+# time extensions), (iii) in any current or future medium and for any number
+# of copies, and (iv) for any purpose whatsoever, including without
+# limitation commercial, advertising or promotional purposes (the
+# "License"). The License shall be deemed effective as of the date CC0 was
+# applied by Affirmer to the Work. Should any part of the License for any
+# reason be judged legally invalid or ineffective under applicable law, such
+# partial invalidity or ineffectiveness shall not invalidate the remainder
+# of the License, and in such case Affirmer hereby affirms that he or she
+# will not (i) exercise any of his or her remaining Copyright and Related
+# Rights in the Work or (ii) assert any associated claims and causes of
+# action with respect to the Work, in either case contrary to Affirmer's
+# express Statement of Purpose.
+#
+# 4. Limitations and Disclaimers.
+#
+#  a. No trademark or patent rights held by Affirmer are waived, abandoned,
+#     surrendered, licensed or otherwise affected by this document.
+#  b. Affirmer offers the Work as-is and makes no representations or
+#     warranties of any kind concerning the Work, express, implied,
+#     statutory or otherwise, including without limitation warranties of
+#     title, merchantability, fitness for a particular purpose, non
+#     infringement, or the absence of latent or other defects, accuracy, or
+#     the present or absence of errors, whether or not discoverable, all to
+#     the greatest extent permissible under applicable law.
+#  c. Affirmer disclaims responsibility for clearing rights of other persons
+#     that may apply to the Work or any use thereof, including without
+#     limitation any person's Copyright and Related Rights in the Work.
+#     Further, Affirmer disclaims responsibility for obtaining any necessary
+#     consents, permissions or other rights required for any use of the
+#     Work.
+#  d. Affirmer understands and acknowledges that Creative Commons is not a
+#     party to this document and has no duty or obligation with respect to
+#     this CC0 or use of the Work.
+#
+system=`uname -s` || exit 1
+machine=`uname -m` || exit 1
+"""
+
+BSD_PROBE = """
+    processor=`uname -p 2>&1` || processor=
+    case "$processor" in
+    ''|unknown) ;;
+    *) machine=$processor ;;
+    esac
+"""
+
+SUNOS_PROBE = """
+    native=`isainfo -n 2>&1` || native=
+    case "$native" in
+    '') ;;
+    *) machine=$native ;;
+    esac
+"""
+
+END = """
+*) echo "SuperELF has no executable for $system/$machine" >&2
+   exit 126 ;;
+esac
+"""
+
+PERL = r"""
+use strict;
+use POSIX ();
+
+my %SYSCALL = (
+    x86_64 => [319, 322], amd64 => [319, 322],
+    i386 => [356, 358], i486 => [356, 358], i586 => [356, 358],
+    i686 => [356, 358],
+    arm => [385, 387],
+    aarch64 => [279, 281], arm64 => [279, 281], aarch64_be => [279, 281],
+    riscv32 => [279, 281], riscv64 => [279, 281],
+    loongarch64 => [279, 281],
+    ppc => [360, 362], powerpc => [360, 362],
+    ppc64 => [360, 362], ppc64le => [360, 362],
+    powerpc64 => [360, 362], powerpc64le => [360, 362],
+    s390 => [350, 354], s390x => [350, 354],
+    sparc => [348, 350], sparc64 => [348, 350], sparcv9 => [348, 350],
+    ia64 => [1340, 1342], m68k => [353, 355],
+);
+
+sub syscalls {
+    my ($machine) = @_;
+    return @{$SYSCALL{$machine}} if exists $SYSCALL{$machine};
+    if ($machine =~ /^(?:arm|earm)/) { return @{$SYSCALL{arm}} }
+    if ($machine =~ /^(?:ppc|powerpc)/) { return @{$SYSCALL{ppc}} }
+    return ();
+}
+
+my $mode = shift @ARGV or exit 1;
+if ($mode eq 'probe') {
+    my $machine = shift @ARGV;
+    my ($memfd, $execute) = syscalls($machine);
+    exit 1 unless defined $memfd;
+    my $name = "superelf";
+    my $fd = syscall($memfd, $name, 0);
+    exit($fd >= 0 ? 0 : 1);
+}
+
+my ($bundle, $offset, $size, $machine, @args) = @ARGV;
+my ($memfd, $execute) = syscalls($machine);
+if (!defined $memfd) {
+    print STDERR "SuperELF could not load executable: unsupported machine\n";
+    exit 1;
+}
+my $name = "superelf";
+my $fd = syscall($memfd, $name, 0);
+if ($fd < 0) {
+    print STDERR "SuperELF could not load executable: $!\n";
+    exit 1;
+}
+my $in;
+if (!open($in, "<:raw", $bundle)) {
+    print STDERR "SuperELF could not load executable: $!\n";
+    exit 1;
+}
+if (!seek($in, $offset, 0)) {
+    print STDERR "SuperELF could not load executable: $!\n";
+    exit 1;
+}
+my $remaining = $size;
+while ($remaining > 0) {
+    my $want = $remaining > 1048576 ? 1048576 : $remaining;
+    my $chunk;
+    my $got = read($in, $chunk, $want);
+    if (!defined $got) {
+        print STDERR "SuperELF could not load executable: $!\n";
+        exit 1;
+    }
+    if ($got == 0) {
+        print STDERR "SuperELF could not load executable: SuperELF bundle is truncated\n";
+        exit 1;
+    }
+    my $done = 0;
+    while ($done < $got) {
+        my $part = substr($chunk, $done);
+        my $w = POSIX::write($fd, $part, length($part));
+        if (!defined $w || $w <= 0) {
+            print STDERR "SuperELF could not load executable: $!\n";
+            exit 1;
+        }
+        $done += $w;
+    }
+    $remaining -= $got;
+}
+close($in);
+
+sub c_strings {
+    my (@strings) = @_;
+    my @refs;
+    my @ptrs;
+    for my $string (@strings) {
+        my $copy = $string . "\0";
+        push @refs, $copy;
+        push @ptrs, unpack("J", pack("P", $copy));
+    }
+    push @ptrs, 0;
+    my $buffer = pack("J*", @ptrs);
+    push @refs, $buffer;
+    my $address = unpack("J", pack("P", $buffer));
+    return ($address, \@refs);
+}
+
+my @argv = ($bundle, @args);
+my @env = map { "$_=$ENV{$_}" } keys %ENV;
+my ($argv_address, $argv_refs) = c_strings(@argv);
+my ($envp_address, $envp_refs) = c_strings(@env);
+my $empty = "\0";
+my $empty_address = unpack("J", pack("P", $empty));
+
+$SIG{PIPE} = 'DEFAULT';
+$SIG{XFSZ} = 'DEFAULT';
+
+my $result = syscall($execute, $fd, $empty_address, $argv_address, $envp_address, 0x1000);
+my $failure = $!;
+if (-d "/proc/self/fd") {
+    my $path = "/proc/self/fd/$fd";
+    { no warnings 'exec'; exec { $path } $bundle, @args; }
+    $failure = $!;
+}
+print STDERR "SuperELF could not load executable: $failure\n";
+exit 1;
+"""
+
+RUBY = r"""
+begin
+  require 'fiddle'
+rescue LoadError
+  exit 1
+end
+
+def symbol(libc, name)
+  libc[name]
+rescue Fiddle::DLError
+  nil
+end
+
+begin
+  LIBC = Fiddle.dlopen(nil)
+rescue Fiddle::DLError
+  exit 1
+end
+MEMFD_ADDR = symbol(LIBC, 'memfd_create')
+FEXECVE_ADDR = symbol(LIBC, 'fexecve')
+EXECVE_ADDR = symbol(LIBC, 'execve')
+
+MODE = ARGV.shift
+if MODE == 'probe'
+  ARGV.shift
+  exit 1 unless MEMFD_ADDR && (FEXECVE_ADDR || (EXECVE_ADDR && File.directory?('/proc/self/fd')))
+  begin
+    memfd = Fiddle::Function.new(MEMFD_ADDR, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_UINT], Fiddle::TYPE_INT)
+    name = Fiddle::Pointer["superelf"]
+    fd = memfd.call(name, 0)
+    exit(fd >= 0 ? 0 : 1)
+  rescue StandardError
+    exit 1
+  end
+end
+
+BUNDLE = ARGV.shift
+OFFSET = ARGV.shift.to_i
+SIZE = ARGV.shift.to_i
+MACHINE = ARGV.shift
+ARGS = ARGV
+
+def fail_load(error)
+  STDERR.puts "SuperELF could not load executable: #{error}"
+  exit 1
+end
+
+def errno_message
+  errno = Fiddle.last_error
+  begin
+    SystemCallError.new(nil, errno).message
+  rescue StandardError
+    "errno #{errno}"
+  end
+end
+
+begin
+  memfd = Fiddle::Function.new(MEMFD_ADDR, [Fiddle::TYPE_VOIDP, Fiddle::TYPE_UINT], Fiddle::TYPE_INT)
+  name = Fiddle::Pointer["superelf"]
+  fd = memfd.call(name, 0)
+  fail_load(errno_message) if fd < 0
+
+  source = File.open(BUNDLE, "rb")
+  source.seek(OFFSET)
+  image = IO.for_fd(fd, "wb", autoclose: false)
+  remaining = SIZE
+  while remaining > 0
+    chunk = source.read([remaining, 1048576].min)
+    fail_load("SuperELF bundle is truncated") if chunk.nil? || chunk.empty?
+    offset = 0
+    while offset < chunk.bytesize
+      part = offset == 0 ? chunk : chunk.byteslice(offset, chunk.bytesize - offset)
+      begin
+        written = image.syswrite(part)
+      rescue Errno::EINTR
+        next
+      rescue SystemCallError => error
+        fail_load(error.message)
+      end
+      offset += written
+    end
+    remaining -= chunk.bytesize
+  end
+rescue SystemCallError => error
+  fail_load(error.message)
+end
+
+def pointer_array(strings)
+  word = Fiddle::SIZEOF_VOIDP
+  refs = []
+  addresses = strings.map do |string|
+    copy = string.b + "\0".b
+    refs << copy
+    Fiddle::Pointer[copy].to_i
+  end
+  addresses << 0
+  buffer = Fiddle::Pointer.malloc(addresses.length * word, Fiddle::RUBY_FREE)
+  addresses.each_with_index do |address, index|
+    buffer[index * word, word] = [address].pack("J")
+  end
+  refs << buffer
+  [buffer, refs]
+end
+
+argv = [BUNDLE] + ARGS
+env = ENV.map { |key, value| key.b + "=".b + value.b }
+argv_pointer, _keep_argv = pointer_array(argv)
+envp_pointer, _keep_envp = pointer_array(env)
+
+begin
+  Signal.trap("PIPE", "DEFAULT")
+  Signal.trap("XFSZ", "DEFAULT")
+rescue ArgumentError
+end
+
+failure = nil
+if FEXECVE_ADDR
+  begin
+    fexecve = Fiddle::Function.new(FEXECVE_ADDR,
+      [Fiddle::TYPE_INT, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+    result = fexecve.call(fd, argv_pointer, envp_pointer)
+    failure = errno_message if result < 0
+  rescue StandardError => error
+    failure = error.message
+  end
+end
+if EXECVE_ADDR && File.directory?('/proc/self/fd')
+  begin
+    path_string = "/proc/self/fd/#{fd}"
+    path = Fiddle::Pointer[path_string]
+    execve = Fiddle::Function.new(EXECVE_ADDR,
+      [Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP, Fiddle::TYPE_VOIDP], Fiddle::TYPE_INT)
+    result = execve.call(path, argv_pointer, envp_pointer)
+    failure = errno_message if result < 0
+  rescue StandardError => error
+    failure = error.message
+  end
+end
+fail_load(failure || "fexecve unavailable")
+"""
+
+LUA = r"""
+local ok, ffi = pcall(require, "ffi")
+if not ok then os.exit(1) end
+
+pcall(ffi.cdef, [[
+int memfd_create(const char *name, unsigned int flags);
+int fexecve(int fd, char *const *argv, char *const *envp);
+int execve(const char *path, char *const *argv, char *const *envp);
+long write(int fd, const void *buf, unsigned long count);
+char *strerror(int errnum);
+void *signal(int signum, void *handler);
+int access(const char *path, int mode);
+extern char **environ;
+]])
+
+local libc = ffi.C
+local function errmsg(err)
+  local text = libc.strerror(err)
+  if text == nil then return "errno " .. tostring(err) end
+  return ffi.string(text)
+end
+local function fail(message)
+  io.stderr:write("SuperELF could not load executable: " .. message .. "\n")
+  os.exit(1)
+end
+
+local mode = arg[0]
+if mode == "probe" then
+  local ok_mem, memfd_create = pcall(function() return libc.memfd_create end)
+  if not ok_mem or memfd_create == nil then os.exit(1) end
+  local ok_fex, fexecve = pcall(function() return libc.fexecve end)
+  local ok_ex, execve = pcall(function() return libc.execve end)
+  if not ok_ex or execve == nil then os.exit(1) end
+  local has_proc = libc.access("/proc/self/fd", 0) == 0
+  if (not ok_fex or fexecve == nil) and not has_proc then os.exit(1) end
+  local fd = memfd_create("superelf", 0)
+  if fd < 0 then os.exit(1) end
+  os.exit(0)
+end
+
+local bundle = arg[1]
+local offset = tonumber(arg[2])
+local size = tonumber(arg[3])
+local user_args = {}
+local index = 5
+while arg[index] ~= nil do
+  user_args[#user_args + 1] = arg[index]
+  index = index + 1
+end
+
+local ok_mem, memfd_create = pcall(function() return libc.memfd_create end)
+if not ok_mem or memfd_create == nil then os.exit(1) end
+local fd = memfd_create("superelf", 0)
+if fd < 0 then fail(errmsg(ffi.errno())) end
+
+local source, open_error = io.open(bundle, "rb")
+if not source then fail(open_error or "cannot open bundle") end
+if not source:seek("set", offset) then fail("cannot seek bundle") end
+local remaining = size
+while remaining > 0 do
+  local want = math.min(remaining, 1048576)
+  local chunk = source:read(want)
+  if chunk == nil or #chunk == 0 then fail("SuperELF bundle is truncated") end
+  local done = 0
+  while done < #chunk do
+    local part = done == 0 and chunk or chunk:sub(done + 1)
+    local count = #chunk - done
+    local written = tonumber(libc.write(fd, part, count))
+    if written < 0 then
+      local err = ffi.errno()
+      if err ~= 4 then fail(errmsg(err)) end
+    elseif written == 0 then
+      fail("write returned zero")
+    else
+      done = done + written
+    end
+  end
+  remaining = remaining - #chunk
+end
+source:close()
+
+local function make_argv(values)
+  local count = #values
+  local pointers = ffi.new("char *[?]", count + 1)
+  local keep = {}
+  for i = 1, count do
+    local value = values[i]
+    local buffer = ffi.new("char[?]", #value + 1)
+    if #value > 0 then ffi.copy(buffer, value, #value) end
+    keep[i] = buffer
+    pointers[i - 1] = ffi.cast("char *", buffer)
+  end
+  pointers[count] = nil
+  return pointers, keep
+end
+
+local argv_values = { bundle }
+for i = 1, #user_args do argv_values[#argv_values + 1] = user_args[i] end
+local argv, keep_argv = make_argv(argv_values)
+local envp = ffi.cast("char *const *", libc.environ)
+
+libc.signal(13, nil)
+libc.signal(25, nil)
+
+local failure = nil
+local ok_fex, fexecve = pcall(function() return libc.fexecve end)
+if ok_fex and fexecve ~= nil then
+  local result = fexecve(fd, argv, envp)
+  if result < 0 then failure = errmsg(ffi.errno()) end
+end
+if libc.access("/proc/self/fd", 0) == 0 then
+  local ok_ex, execve = pcall(function() return libc.execve end)
+  if ok_ex and execve ~= nil then
+    local proc_path = "/proc/self/fd/" .. tostring(fd)
+    local path_buffer = ffi.new("char[?]", #proc_path + 1)
+    ffi.copy(path_buffer, proc_path, #proc_path)
+    local result = execve(path_buffer, argv, envp)
+    if result < 0 then failure = errmsg(ffi.errno()) end
+  end
+end
+fail(failure or "fexecve unavailable")
+"""
+
+
+def shell_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def memory_loader():
+    return f"""
+superelf_perl={shell_quote(PERL)}
+superelf_ruby={shell_quote(RUBY)}
+superelf_luajit={shell_quote(LUA)}
+probe=`(python3 -I -B -S -c '
+import os
+import sys
+if os.execve not in os.supports_fd:
+    sys.exit(1)
+os.close(os.memfd_create("superelf"))
+print("available")
+') 2>&1` || probe=unavailable
+if test "$probe" = available
+then
+case $# in
+0) set -- "$0" "$offset" "$size" "$machine" ;;
+*) set -- "$0" "$offset" "$size" "$machine" "$@" ;;
+esac
+exec python3 -I -B -S -c '
+import os
+import signal
+import sys
+
+bundle, offset, size, machine = sys.argv[1:5]
+try:
+    fd = os.memfd_create("superelf")
+    with open(bundle, "rb") as source, os.fdopen(fd, "wb", closefd=False) as image:
+        source.seek(int(offset))
+        remaining = int(size)
+        while remaining:
+            chunk = source.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                sys.exit("SuperELF bundle is truncated")
+            image.write(chunk)
+            remaining -= len(chunk)
+    # Python ignores these signals on startup. Restore normal CLI behavior.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+    os.execve(fd, [bundle] + sys.argv[5:], os.environ)
+except OSError as error:
+    sys.exit("SuperELF could not load executable: %s" % error)
+' "$@"
+exit 1
+fi
+if probe=$(perl -e "$superelf_perl" probe "$machine" 2>&1)
+then
+case $# in
+0) set -- "$0" "$offset" "$size" "$machine" ;;
+*) set -- "$0" "$offset" "$size" "$machine" "$@" ;;
+esac
+exec perl -e "$superelf_perl" load "$@"
+exit 1
+fi
+if probe=$(ruby -e "$superelf_ruby" probe "$machine" 2>&1)
+then
+case $# in
+0) set -- "$0" "$offset" "$size" "$machine" ;;
+*) set -- "$0" "$offset" "$size" "$machine" "$@" ;;
+esac
+exec ruby -e "$superelf_ruby" load "$@"
+exit 1
+fi
+if probe=$(luajit -e "$superelf_luajit" probe "$machine" 2>&1)
+then
+case $# in
+0) set -- "$0" "$offset" "$size" "$machine" ;;
+*) set -- "$0" "$offset" "$size" "$machine" "$@" ;;
+esac
+exec luajit -e "$superelf_luajit" load "$@"
+exit 1
+fi
+"""
+
+
+# Keep the code inline. Some Bourne shells write here-documents to disk.
+MEMORY = memory_loader()
+
+# Keep the program invocation outside the extraction subshell so it inherits
+# the original standard input and umask. Never retry a started program.
+TEMPORARY = """
+case "$TMPDIR" in
+/*) base=$TMPDIR ;;
+'') base=/tmp ;;
+*) base=./$TMPDIR ;;
+esac
+dir=$base/superelf.$$
+if (umask 077 && mkdir "$dir")
+then
+    program=$dir/program
+else
+    echo "SuperELF: anonymous execution unavailable. Need writable temporary storage in $base." >&2
+    exit 126
+fi
+trap 'rm -f "$program"; rmdir "$dir"' 0
+trap 'exit 129' 1
+trap 'exit 130' 2
+trap 'exit 143' 15
+
+if (
+@READ@
+) < "$0" > "$program" 2>/dev/null &&
+    test "`wc -c < "$program"`" -eq "$size" &&
+    chmod 700 "$program"
+then
+    case $# in
+    0) "$program" ;;
+    *) "$program" "$@" ;;
+    esac
+    exit $?
+fi
+echo "SuperELF: bundle truncated or unable to write executable in $base" >&2
+exit 126
+"""
+
+SPLIT = """
+dir=`dirname "$0"` || exit 1
+case $# in
+0) exec "$dir/$program" ;;
+*) exec "$dir/$program" "$@" ;;
+esac
+"""
+
+
+def dispatcher(systems):
+    probes = []
+    bsd = systems.intersection({"FreeBSD", "NetBSD", "OpenBSD", "DragonFly"})
+    if bsd:
+        probes.append("|".join(sorted(bsd)) + ")" + BSD_PROBE + "    ;;\n")
+    if "SunOS" in systems:
+        probes.append("SunOS)" + SUNOS_PROBE + "    ;;\n")
+    script = START
+    if probes:
+        script += 'case "$system" in\n' + "".join(probes) + "esac\n"
+    return script + 'case "$system/$machine" in\n'
+
+
+def target_pattern(system, machines):
+    # Every arm of a shell case pattern needs its own system prefix.
+    return "|".join(f"{system}/{name}" for name in machines.split("|"))
+
+
+def temporary_loader(sizes):
+    # The dd reads share a file position. Tiny ELFs need a separate path
+    # because some implementations do not seek when count is zero.
+    reads = []
+    if min(sizes) < 512:
+        tiny = 'dd bs=512 skip="$skip" count=1 | dd bs=1 count="$extra"'
+        if max(sizes) < 512:
+            return TEMPORARY.replace("@READ@", "    " + tiny)
+        reads.extend(['    if test "$blocks" = 0', "    then",
+                      "        " + tiny, "        exit $?", "    fi"])
+    reads.append('    dd bs=512 skip="$skip" count="$blocks" || exit 1')
+    if all(size % 512 for size in sizes):
+        reads.append('    dd bs=1 count="$extra" || exit 1')
+    elif any(size >= 512 and size % 512 for size in sizes):
+        reads.extend(['    if test "$extra" != 0', "    then",
+                      '        dd bs=1 count="$extra" || exit 1', "    fi"])
+    return TEMPORARY.replace("@READ@", "\n".join(reads))
+
+
+def execution_sections(systems, sizes):
+    temporary = temporary_loader(sizes)
+    if "Linux" not in systems:
+        return temporary
+
+    # Heirloom sh treats quoted $(...) as literal text but rejects unquoted
+    # substitutions. Finish the fallback before it parses any newer syntax.
+    # Keep this case separate: shells parse an entire case before running it.
+    legacy = """
+case "$(echo yes)" in
+yes) ;;
+*)
+""" + temporary + """;;
+esac
+"""
+    if systems == {"Linux"}:
+        return legacy + MEMORY + temporary
+    return legacy + 'case "$system" in\nLinux)\n' + MEMORY + ";;\nesac\n" + temporary
+
+
+def launcher(slices, extents=None):
+    systems = {system for system, _ in slices}
+    sizes = [size for _, size in slices.values()]
+    has_blocks = max(sizes) >= 512
+    has_extra = any(size % 512 for size in sizes)
+    loaders = execution_sections(systems, sizes)
+    # Keep binary bytes beyond the initial shell read buffer. Recompute
+    # offsets if the case table ever grows past the reserved prefix.
+    prefix = 32768 if extents is not None else 8192
+    while True:
+        offset = prefix
+        lines = [dispatcher(systems)]
+        for index, ((system, machines), (_, size)) in enumerate(slices.items()):
+            if extents is not None:
+                offset, length = extents[f"elf-{index}"]
+                if length != size or offset < prefix:
+                    raise ValueError("unexpected ISO file extent")
+            blocks, extra = divmod(size, 512)
+            lines.append(f"{target_pattern(system, machines)})\n")
+            if system == "Linux":
+                lines.append(f"    offset={offset}\n")
+            lines.append(f"    skip={offset // 512}\n")
+            if has_blocks:
+                lines.append(f"    blocks={blocks}\n")
+            if has_extra:
+                lines.append(f"    extra={extra}\n")
+            lines.append(f"    size={size} ;;\n")
+            offset += size + (-size % 512)
+        lines.append(END)
+        header = ("".join(lines) + loaders).encode("ascii")
+        if len(header) <= prefix:
+            return header.ljust(prefix, b"\n")
+        if extents is not None:
+            raise ValueError("launcher exceeds the ISO system area")
+        prefix *= 2
+
+
+def make_split(directory, slices):
+    lines = [dispatcher({system for system, _ in slices})]
+    for index, (target, (path, _)) in enumerate(slices.items()):
+        name = f"elf-{index}"
+        executable = directory / name
+        shutil.copyfile(path, executable)
+        executable.chmod(executable.stat().st_mode | 0o111)
+        lines.append(f"{target_pattern(*target)}) program={name} ;;\n")
+    script = directory / "run"
+    script.write_bytes(("".join(lines) + END + SPLIT).encode("ascii"))
+    script.chmod(script.stat().st_mode | 0o111)
+
+
+def make_iso(bundle, slices):
+    directory = bundle.parent / "contents"
+    directory.mkdir()
+    make_split(directory, slices)
+    # Rock Ridge preserves executable modes and the lowercase launcher name.
+    subprocess.run(["xorriso", "-as", "mkisofs", "-quiet", "-R", "-V", "SUPERELF",
+                    "-o", bundle.absolute(), directory.absolute()], check=True)
+    report = subprocess.run(["xorriso", "-indev", bundle.absolute(), "-find", "/",
+                             "-type", "f", "-exec", "report_lba", "--"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
+    # Use the actual ISO sector addresses so the Linux launcher shares the
+    # exact same ELF bytes as the mounted filesystem. Require one extent each.
+    extents = {}
+    for line in report.stdout.decode("ascii").splitlines():
+        if not line.startswith("File data lba:"):
+            continue
+        fields = line.partition(":")[2].split(",")
+        part, sector, _, size, filename = (field.strip() for field in fields)
+        name = filename.strip("'").lstrip("/")
+        if part != "0" or name in extents:
+            raise ValueError(f"unsupported multi-extent ISO file {name}")
+        extents[name] = (int(sector) * 2048, int(size))
+    if any(f"elf-{i}" not in extents for i in range(len(slices))):
+        raise ValueError("xorriso did not report all ELF locations")
+    # ISO 9660 reserves the first 16 sectors for system-specific use.
+    with bundle.open("r+b") as dest:
+        dest.write(launcher(slices, extents))
+
+
+def collect_slices(output, inputs, default_system):
+    if default_system is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+", default_system):
+        raise ValueError("expected a literal uname -s name for --os")
+    slices = {}
+    for argument in inputs:
+        label, separator, filename = argument.partition("=")
+        if not separator or "/" in label:
+            label = None
+            filename = argument
+        path = Path(filename)
+        if path.resolve() == output.resolve():
+            raise ValueError("output would overwrite an input")
+        detected, machines = identify(path)
+        system = label if label is not None else default_system or detected or "Linux"
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", system):
+            raise ValueError("expected a literal uname -s name")
+        target = (system, machines)
+        if target in slices:
+            raise ValueError(f"duplicate target {system}/{machines}")
+        slices[target] = (path, path.stat().st_size)
+    return slices
+
+
+def build(output, inputs, default_system, split, iso):
+    slices = collect_slices(output, inputs, default_system)
+    with tempfile.TemporaryDirectory(dir=output.parent) as staging:
+        bundle = Path(staging) / "bundle"
+        if split:
+            bundle.mkdir()
+            make_split(bundle, slices)
+            bundle.rename(output)
+            return
+        if iso:
+            make_iso(bundle, slices)
+        else:
+            with bundle.open("wb") as dest:
+                dest.write(launcher(slices))
+                for path, size in slices.values():
+                    start = dest.tell()
+                    with path.open("rb") as source:
+                        shutil.copyfileobj(source, dest)
+                    if dest.tell() - start != size:
+                        raise ValueError(f"{path} changed size during packaging")
+                    dest.write(bytes(-size % 512))
+        bundle.chmod(bundle.stat().st_mode | 0o111)
+        os.replace(bundle, output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("-o", "--output", required=True, type=Path)
+    parser.add_argument("--os", help="override ELF OS detection for unlabelled inputs")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--split", action="store_true",
+                        help="portable directory with a shell launcher and ELFs")
+    layout.add_argument("--iso", action="store_true",
+                        help="unified executable that also mounts as a read-only ISO (needs xorriso)")
+    parser.add_argument("inputs", nargs="+", metavar="[OS=]ELF",
+                        help="optionally prefix each path with its uname -s name and =")
+    args = parser.parse_args()
+    try:
+        build(args.output, args.inputs, args.os, args.split, args.iso)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
