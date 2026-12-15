@@ -21,6 +21,13 @@ OS_ABI = {
     12: "OpenBSD",
 }
 
+# Conventional shared-memory mounts accessible to shell utilities.
+SHM_DIRS = {
+    "Linux": "/dev/shm",
+    "NetBSD": "/var/shm",
+    "DragonFly": "/var/run/shm",
+}
+
 
 # e_machine, EI_CLASS, EI_DATA -> shell patterns for the host CPU name
 TARGETS = {
@@ -692,37 +699,52 @@ MEMORY = memory_loader()
 # Keep the program invocation outside the extraction subshell so it inherits
 # the original standard input and umask. Never retry a started program.
 TEMPORARY = """
-case "$TMPDIR" in
-/*) base=$TMPDIR ;;
-'') base=/tmp ;;
-*) base=./$TMPDIR ;;
+case "$SUPERELF_SHM_DIR" in
+'') ;;
+/*) shm=$SUPERELF_SHM_DIR ;;
+*) echo "SuperELF: SUPERELF_SHM_DIR must be an absolute path" >&2
+   exit 126 ;;
 esac
-dir=$base/superelf.$$
-if (umask 077 && mkdir "$dir")
-then
-    program=$dir/program
-else
-    echo "SuperELF: anonymous execution unavailable. Need writable temporary storage in $base." >&2
-    exit 126
-fi
-trap 'rm -f "$program"; rmdir "$dir"' 0
-trap 'exit 129' 1
-trap 'exit 130' 2
-trap 'exit 143' 15
-
-if (
-@READ@
-) < "$0" > "$program" 2>/dev/null &&
-    test "`wc -c < "$program"`" -eq "$size" &&
-    chmod 700 "$program"
-then
-    case $# in
-    0) "$program" ;;
-    *) "$program" "$@" ;;
+case "$TMPDIR" in
+'') tmp=/tmp ;;
+/*) tmp=$TMPDIR ;;
+*) tmp=./$TMPDIR ;;
+esac
+program=
+for base in "$shm" "$tmp"
+do
+    case "$base" in
+    '') continue ;;
     esac
-    exit $?
-fi
-echo "SuperELF: bundle truncated or unable to write executable in $base" >&2
+    dir=$base/superelf.$$
+    if (umask 077 && mkdir "$dir") 2>/dev/null
+    then
+        program=$dir/program
+        trap 'rm -f "$program"; rmdir "$dir"' 0
+        trap 'exit 129' 1
+        trap 'exit 130' 2
+        trap 'exit 143' 15
+    else
+        continue
+    fi
+
+    if (
+@READ@
+    ) < "$0" > "$program" 2>/dev/null &&
+        test "`wc -c < "$program"`" -eq "$size" &&
+        chmod 700 "$program" && test -x "$program"
+    then
+        case $# in
+        0) "$program" ;;
+        *) "$program" "$@" ;;
+        esac
+        exit $?
+    fi
+    rm -f "$program"
+    rmdir "$dir"
+    trap 0 1 2 15
+done
+echo "SuperELF: bundle truncated or no usable storage. Check SUPERELF_SHM_DIR and TMPDIR." >&2
 exit 126
 """
 
@@ -792,6 +814,24 @@ esac
     return legacy + 'case "$system" in\nLinux)\n' + MEMORY + ";;\nesac\n" + temporary
 
 
+def storage_selection(system):
+    if system in ("FreeBSD", "OpenBSD"):
+        return """    case "`mount 2>&1`" in
+    *" on /tmp (mfs,"*|*" on /tmp (tmpfs,"*) shm=/tmp ;;
+    *) shm= ;;
+    esac
+"""
+    if system == "SunOS":
+        # Solaris and illumos commonly mount tmpfs at /tmp. Respect TMPDIR
+        # when /tmp is an ordinary directory.
+        return """    case "`df -n /tmp 2>&1`" in
+    *:*tmpfs*) shm=/tmp ;;
+    *) shm= ;;
+    esac
+"""
+    return f"    shm={SHM_DIRS.get(system, '')}\n"
+
+
 def launcher(slices, extents=None):
     systems = {system for system, _ in slices}
     sizes = [size for _, size in slices.values()]
@@ -811,6 +851,7 @@ def launcher(slices, extents=None):
                     raise ValueError("unexpected ISO file extent")
             blocks, extra = divmod(size, 512)
             lines.append(f"{target_pattern(system, machines)})\n")
+            lines.append(storage_selection(system))
             if system == "Linux":
                 lines.append(f"    offset={offset}\n")
             lines.append(f"    skip={offset // 512}\n")

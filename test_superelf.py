@@ -18,7 +18,7 @@ class SuperELF(unittest.TestCase):
         self.bundle = self.root / "fat program"
         self.tmp = self.root / "scratch *"
         self.tmp.mkdir()
-        self.env = dict(os.environ, TMPDIR=str(self.tmp))
+        self.env = dict(os.environ, SUPERELF_SHM_DIR=str(self.tmp))
         self.probe = self.root / "probe"
 
         self.compile_probe(self.probe)
@@ -62,6 +62,63 @@ int main(int argc, char **argv) {
             (tools / name).symlink_to(shutil.which(name))
         self.env["PATH"] = str(tools)
         self.check_shells()
+
+    @unittest.skipUnless(shutil.which("bwrap"), "requires bubblewrap")
+    def test_shared_memory_default(self):
+        self.pack("NetBSD=/bin/readlink", "DragonFly=/bin/readlink")
+        self.env.pop("SUPERELF_SHM_DIR")
+        self.env["TMPDIR"] = str(self.tmp)
+        sandbox = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
+                   "--bind", self.tmp, self.tmp, "--tmpfs", "/var"]
+        check = subprocess.run([*sandbox, "true"], capture_output=True)
+        if check.returncode:
+            self.skipTest(check.stderr.decode())
+        verify = """
+        "$1" /proc/self/exe
+        result=$?
+        test -z "`ls -A "$2"`" || exit 1
+        exit "$result"
+        """
+        for system, path in [("NetBSD", "/var/shm"), ("DragonFly", "/var/run/shm")]:
+            self.simulate_host(system, platform.machine())
+            for readonly in [False, True]:
+                with self.subTest(system=system, readonly=readonly):
+                    shell = [*sandbox, "--tmpfs", path]
+                    if readonly:
+                        shell.extend(["--remount-ro", path])
+                    result = self.launch(path, shell=[*shell, "sh", "-c", verify, "check"])
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, b"")
+                    expected = self.tmp if readonly else Path(path)
+                    self.assertEqual(Path(result.stdout.decode().strip()).parent.parent, expected)
+
+    def test_temp_directory_fallback(self):
+        self.pack("FreeBSD=/bin/readlink", "OpenBSD=/bin/readlink", "SunOS=/bin/readlink")
+        self.env["TMPDIR"] = str(self.tmp)
+        self.env.pop("SUPERELF_SHM_DIR")
+        for command in ["df", "mount"]:
+            tool = self.root / command
+            tool.write_text('#!/bin/sh\necho "$TEST_MOUNT"\n')
+            tool.chmod(0o755)
+        for system, listing in [("FreeBSD", "tmpfs on /tmp (tmpfs, local)"),
+                                ("OpenBSD", "mfs:12 on /tmp (mfs, local)"),
+                                ("SunOS", "/tmp : tmpfs")]:
+            self.simulate_host(system, platform.machine())
+            for report, expected in [("", self.tmp), (listing, Path("/tmp"))]:
+                with self.subTest(system=system, report=report):
+                    self.env["TEST_MOUNT"] = report
+                    result = self.launch("/proc/self/exe")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(Path(result.stdout.decode().strip()).parent.parent, expected)
+
+    def test_no_storage(self):
+        self.pack(f"NetBSD={self.probe}")
+        self.simulate_host("NetBSD", platform.machine())
+        self.env.update(SUPERELF_SHM_DIR=str(self.root / "missing"),
+                        TMPDIR=str(self.root / "also missing"))
+        result = self.launch()
+        self.assertEqual(result.returncode, 126)
+        self.assertIn(b"no usable storage", result.stderr)
 
     @unittest.skipUnless(os.environ.get("LEGACY_SH"), "requires a legacy Bourne shell")
     def test_legacy_mixed_fallback(self):
@@ -131,7 +188,9 @@ int main(int argc, char **argv) {
         self.pack(f"Linux={self.probe}")
         linux = header()
         self.assertIn("memfd_create", linux)
-        self.assertIn("TMPDIR", linux)
+        self.assertIn("SUPERELF_SHM_DIR", linux)
+        self.assertIn("shm=/dev/shm", linux)
+        self.assertNotIn("/var/shm", linux)
         for unused in ["uname -p", "BSD", "isainfo", "SunOS", "count=1 |"]:
             self.assertNotIn(unused, linux)
 
@@ -153,7 +212,7 @@ int main(int argc, char **argv) {
         self.pack("--split", f"SunOS={self.probe}")
         split = (self.bundle / "run").read_text()
         self.assertIn("isainfo -n", split)
-        for unused in ["uname -p", "BSD", "python3", "TMPDIR", "dd bs="]:
+        for unused in ["uname -p", "BSD", "python3", "SUPERELF_SHM_DIR", "dd bs="]:
             self.assertNotIn(unused, split)
 
     def test_aligned_extraction(self):
@@ -276,7 +335,7 @@ esac""",
         check = subprocess.run([*sandbox, "true"], capture_output=True)
         if check.returncode:
             self.skipTest(check.stderr.decode())
-        self.env.update(HOME=str(self.root), TMPDIR=str(self.root / "missing"))
+        self.env.update(HOME=str(self.root), SUPERELF_SHM_DIR=str(self.root / "missing"))
         check = subprocess.run([*sandbox, "touch", self.root / "forbidden"],
                                capture_output=True)
         self.assertNotEqual(check.returncode, 0)
@@ -292,10 +351,10 @@ esac""",
         self.bundle = self.root / "bsd"
         self.pack("--os", "FreeBSD", self.probe)
         self.simulate_host("FreeBSD", platform.machine())
-        self.env["TMPDIR"] = str(self.tmp)
+        self.env.update(SUPERELF_SHM_DIR=str(self.tmp), TMPDIR=str(self.root))
         result = self.launch(shell=sandbox)
         self.assertEqual(result.returncode, 126)
-        self.assertIn(b"writable temporary storage", result.stderr)
+        self.assertIn(b"no usable storage", result.stderr)
 
     @unittest.skipUnless(platform.machine() == "x86_64", "requires x86 GNU binutils")
     def test_two_architectures(self):

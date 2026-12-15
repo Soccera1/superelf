@@ -31,7 +31,7 @@ a file so the launcher can reopen it using `$0`.
 
 | Option | Output | How to run | Writable storage at runtime |
 | --- | --- | --- | --- |
-| Default | One executable | `./hello` | Required for temporary extraction |
+| Default | One executable | `./hello` | Extraction needs a writable location that allows execution |
 | `--split` | Directory of ELFs and a launcher | `./hello-dir/run` | None |
 | `--iso` | One executable Rock Ridge ISO | `./hello.iso` or the mounted `run` | Same as default when run directly, none when mounted |
 
@@ -94,16 +94,33 @@ there is no matching target or temporary extraction failed.
   and LuaJIT in order. An installed interpreter alone does not guarantee
   support. Once a loader starts, the launcher reports failures directly
   to avoid running the program twice.
-- **Temporary extraction** is the default on other systems and the fallback
-  on Linux. Older shells such as Heirloom sh take this path directly.
-  The launcher copies the selected ELF into a private directory under
-  `$TMPDIR` (default `/tmp`), checks its size and removes it on normal exit.
-  The directory must allow writes and execution. Required utilities are
-  `mkdir`, `dd`, `test`, `wc`, `chmod`, `rm` and `rmdir`. Forced termination
-  can leave temporary files behind.
+- **File extraction** is the default on other systems and the fallback on
+  Linux. Older shells such as Heirloom sh take this path directly.
 
 Programs see the bundle path as `argv[0]` for memory execution, the temporary
 path after extraction, or the sibling ELF path in a split or mounted layout.
+
+### Extraction locations
+
+Set `SUPERELF_SHM_DIR` to an absolute path to override the first choice.
+Otherwise the launcher uses the following platform defaults.
+
+| System | Preferred directory |
+| --- | --- |
+| Linux | `/dev/shm` |
+| NetBSD | `/var/shm` |
+| DragonFly BSD | `/var/run/shm` |
+| FreeBSD and OpenBSD | `/tmp` when `mount` reports tmpfs or mfs |
+| Solaris and illumos | `/tmp` when `df -n` reports tmpfs |
+
+If no preferred directory is available, or extraction there fails, SuperELF
+uses `$TMPDIR` (default `/tmp`). This can write to disk. The launcher checks
+the extracted size and execute permission before starting the program.
+It never retries after launch. If neither location works, it exits with 126.
+
+Extraction uses `mkdir`, `dd`, `test`, `wc`, `chmod`, `rm` and `rmdir`.
+The launcher removes its private directory on normal exit. Forced
+termination can leave files behind.
 
 ### Compatibility
 
